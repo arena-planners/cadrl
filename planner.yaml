@@ -1,6 +1,6 @@
 action_type: differential_drive
 sensor_needs: [laserscan]
-controls_orientation: true
+controls_orientation: false
 
 depends:
   global_plan: true
