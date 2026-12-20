@@ -39,12 +39,15 @@ The chosen action is ``[speed_fraction, heading_change]``: forward speed
 heading. Upstream ``update_action`` commands ``twist.linear.x = v`` and
 ``twist.angular.z = 2 * yaw_error`` where ``yaw_error = (heading_change + psi) -
 psi = heading_change`` -- a proportional turn law with gain 2.0, *not* a
-``heading_change / dt`` slew. We reproduce that as ``omega = 2 * heading_change``;
-no extra diff-drive projection is done here, the bridge owns wheel-level control.
+``heading_change / dt`` slew. We reproduce that as ``omega = 2 * heading_change``.
+Within 2 m of the episode's goal the speed and the turn shrink with the distance,
+and within 0.3 m the robot stops (``cbComputeActionGA3C``). No extra diff-drive
+projection is done here, the bridge owns wheel-level control.
 """
 
 from __future__ import annotations
 
+import math
 import pathlib
 
 import numpy as np
@@ -68,6 +71,9 @@ _PED_RADIUS: float = 0.3            # PED_RADIUS
 _PREF_SPEED: float = 1.0            # default jackal_speed / Config host avg
 _NUM_ACTIONS: int = 11              # logits_p width (deployed network_01900000)
 _KP_YAW: float = 2.0               # upstream update_action: twist.angular.z = 2*yaw_error
+_SLOW_DIST: float = 2.0             # cbComputeActionGA3C: slow down within this distance of the goal (m)
+_STOP_DIST: float = 0.3             # cbComputeActionGA3C: stop within this distance of the goal (m)
+_KP_V: float = 0.5                  # cbComputeActionGA3C: kp_v
 _CLUSTER_GAP: float = 0.3           # consecutive returns farther apart than this start a new cluster
 _CLUSTER_MIN_BEAMS: int = 2
 _CLUSTER_RADIUS_MIN: float = 0.15
@@ -232,6 +238,7 @@ class _Runner:
 
 
 _runner: _Runner | None = None
+_goal: tuple[float, float] | None = None
 
 
 def _get_runner() -> _Runner:
@@ -259,6 +266,16 @@ def _others(peds: np.ndarray | None, ranges: np.ndarray | None, px: float, py: f
     return out
 
 
+def _near_goal(v: float, heading_change: float, dist: float) -> tuple[float, float]:
+    """Speed and turn limited by the distance to the goal (cbComputeActionGA3C)."""
+    if dist < _STOP_DIST:
+        return 0.0, 0.0
+    if dist < _SLOW_DIST:
+        v = min(v, _PREF_SPEED, _KP_V * (dist - 0.1))
+        heading_change *= min(dist - 0.1, 1.0)
+    return v, heading_change
+
+
 def step(features: dict) -> list[float]:
     """Map the bridge feature dict to a differential-drive [v, omega] twist."""
     runner = _get_runner()
@@ -281,6 +298,8 @@ def step(features: dict) -> list[float]:
 
     state = runner.build_state(px, py, theta, vx, vy, gx, gy, others)
     v, heading_change = runner.act(state, theta)
+    if _goal is not None:
+        v, heading_change = _near_goal(v, heading_change, math.hypot(_goal[0] - px, _goal[1] - py))
 
     # upstream update_action: omega = 2 * yaw_error, with yaw_error == heading_change.
     omega = _KP_YAW * heading_change
@@ -288,6 +307,9 @@ def step(features: dict) -> list[float]:
 
 
 def on_reset(episode_id: str, initial_state: dict | None) -> None:
+    global _goal
+    goal = None if initial_state is None else initial_state["goal_pose"]
+    _goal = None if goal is None else (float(goal["x"]), float(goal["y"]))
     # The LSTM is unrolled fresh over the other-agent set each step (no carried
     # hidden state across control steps), so there is nothing to reset.
     _get_runner()
